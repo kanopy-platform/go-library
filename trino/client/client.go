@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -175,14 +176,35 @@ func (c *Client) Connect() error {
 		return fmt.Errorf("malformed server URI, please check your connection string and try again")
 	}
 	c.conn = db
+
+	if err := c.verify(); err != nil {
+		c.conn = nil
+		db.Close() //nolint:errcheck
+		return fmt.Errorf("trino connection check failed: %w", err)
+	}
+
 	log.Info("Connected to Trino")
 
 	return nil
 }
 
+// verify forces a round trip to the server so Connect fails when the server is
+// unreachable or rejects the request. sql.Open does not contact the server;
+// without this check the first query is the first network request.
+func (c *Client) verify() error {
+	rows, err := c.Query(context.Background(), "SELECT 1")
+	if err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
 // Disconnect closes the connection to the Trino server.
 // it is intended to be used as a defer function so no error is returned.
 func (c *Client) Disconnect() {
+	if c.conn == nil {
+		return
+	}
 	c.conn.Close() //nolint:errcheck
 	log.Info("Connection to Trino closed")
 }
@@ -211,11 +233,34 @@ func (c *Client) Query(ctx context.Context, statement string, args ...any) (*sql
 		}
 
 		count++
-		if count > c.retryCount {
+		log.Warnf("trino query attempt %d failed: %v", count, err)
+
+		if ctx.Err() != nil || !retryable(err) || count > c.retryCount {
 			return nil, fmt.Errorf("query failed after %d attempts: %w", count, err)
 		}
 
 		time.Sleep(time.Second * 2 * time.Duration(count)) // exponential backoff
+	}
+}
+
+// retryable reports whether a failed query attempt can plausibly succeed on a
+// later attempt. An ErrQueryFailed with StatusCode 0 is a transport error
+// without an HTTP response. The driver reports mid-execution query failures
+// with StatusCode 200 because the HTTP response itself succeeded; those and
+// 429/5xx responses can be transient. Every other 4xx response is a
+// deterministic rejection of the request, so retrying only adds backoff delay
+// in front of the same failure.
+func retryable(err error) bool {
+	var queryFailed *trino.ErrQueryFailed
+	if !errors.As(err, &queryFailed) {
+		return true
+	}
+
+	switch queryFailed.StatusCode {
+	case 0, http.StatusOK, http.StatusTooManyRequests:
+		return true
+	default:
+		return queryFailed.StatusCode >= 500
 	}
 }
 
